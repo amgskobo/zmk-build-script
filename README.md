@@ -546,7 +546,7 @@ without an additional host parser dependency.
 | Workflow | Purpose |
 | --- | --- |
 | [Compatibility](.github/workflows/compatibility.yml) | Hosted shell checks on Windows/macOS/Linux; Docker and firmware checks on Ubuntu. |
-| [Self-hosted Build](.github/workflows/self-hosted-build.yml) | Manual `platform: macos\|windows\|linux\|all`, `mode: validate\|build\|firmware`. Validate runs shell and Docker contracts; build runs all layers; firmware selects the existing firmware layer. |
+| [Self-hosted Build](.github/workflows/self-hosted-build.yml) | Manual `platform: macos\|windows\|linux\|all`, `mode: preflight\|validate\|build\|firmware`. Preflight checks runner and Docker access. Validate runs shell and Docker contracts, build runs all layers, and firmware selects the firmware layer. |
 | [Auto Build External ZMK Repos](.github/workflows/auto-build.yml) | Resolve the list on Ubuntu, then route each source to an eligible self-hosted runner. |
 | [Heartbeat](.github/workflows/heartbeat.yml) | Update the tracked heartbeat record; this workflow commits and pushes. |
 
@@ -572,6 +572,14 @@ check Docker from the runner's non-login Git Bash environment as well as an
 interactive terminal; a running service may still have the environment from when
 it started. Refresh the runner session/service after changing its PATH.
 Limit self-hosted execution to trusted workflows.
+
+After starting or repairing a runner, confirm it is online with the required labels
+in Settings → Actions → Runners. Run Self-hosted Build with the affected
+`platform` and `mode: preflight` to check that GitHub can assign a job and that
+the job's shell can reach the Linux Docker engine. This mode reports Docker
+capacity in the job log and archives private diagnostics. It skips the test suites,
+test cache changes, and report uploads. A job waiting for a runner has yet to
+verify Docker access.
 
 ### Scheduling and parallelism
 

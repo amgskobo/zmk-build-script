@@ -478,7 +478,7 @@ local pathを含む期待値fileは非公開で保持します。Bashと標準to
 | workflow | 用途 |
 | --- | --- |
 | [Compatibility](.github/workflows/compatibility.yml) | Windows / macOS / Linux の hosted shell、Ubuntu の Docker / firmware 検証。 |
-| [Self-hosted Build](.github/workflows/self-hosted-build.yml) | 手動の `platform: macos\|windows\|linux\|all`、`mode: validate\|build\|firmware`。validate は shell / Docker、build は全層、firmware は既存の firmware 層を選びます。 |
+| [Self-hosted Build](.github/workflows/self-hosted-build.yml) | 手動の `platform: macos\|windows\|linux\|all`、`mode: preflight\|validate\|build\|firmware`。preflight は runner と Docker へのアクセスを確認し、validate は shell / Docker、build は全層、firmware は firmware 層を実行します。 |
 | [Auto Build External ZMK Repos](.github/workflows/auto-build.yml) | Ubuntu で list を解決し、source ごとに利用可能な self-hosted runner へ割り当てます。 |
 | [Heartbeat](.github/workflows/heartbeat.yml) | 追跡中の heartbeat 記録を更新します。commit / push を含む workflow です。 |
 
@@ -499,6 +499,12 @@ Windows step は標準 install path の Git Bash を明示します。Docker Des
 runner の non-login Git Bash 環境でも Docker を確認します。service は起動時の環境を保持している場合があるため、
 PATH を変更した後は runner の session / service を更新します。
 self-hosted runner は信頼できる workflow に限定します。
+
+runner の起動・復旧後は、Settings → Actions → Runners で必要な label と online 状態を確認します。
+Self-hosted Build の `platform` で対象を選び、`mode: preflight` で GitHub が job を割り当てられることと、
+job の shell から Linux Docker engine に接続できることを確認します。Docker の CPU・メモリ容量は
+job log に表示し、詳細な診断は非公開で保存します。テスト群の実行・test cache の変更・report の
+upload は省略します。runner の割り当て待ちの間は、Docker access は未確認です。
 
 ### scheduleと並列数
 
