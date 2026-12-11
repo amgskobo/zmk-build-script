@@ -382,7 +382,7 @@ if os.environ['LOG_MODE'] == 'delayed' and count >= 3: print('Build complete: 2 
         workflow = yaml.load(pathlib.Path('/tmp/workflows/self-hosted-build.yml').read_text(),
                              Loader=yaml.BaseLoader)
         inputs = workflow['on']['workflow_dispatch']['inputs']
-        self.assertEqual(inputs['mode']['options'], ['validate', 'build', 'firmware'])
+        self.assertEqual(inputs['mode']['options'], ['preflight', 'validate', 'build', 'firmware'])
         self.assertEqual(inputs['profile']['type'], 'boolean')
         self.assertEqual(inputs['profile']['default'], 'false')
         self.assertEqual(workflow['env']['ZMK_TEST_PROFILE'], "${{ inputs.profile && '1' || '0' }}")
@@ -470,6 +470,9 @@ if os.environ['LOG_MODE'] == 'delayed' and count >= 3: print('Build complete: 2 
             capacity = next(s for s in steps if s.get('name') == 'Inspect Docker capacity')
             suite = next(s for s in steps if s.get('name') == 'Verify shell and Docker contracts')
             initialize = next(s for s in steps if s.get('id') == 'publication-init')
+            archive = next(s for s in steps if s.get('name') == 'Preserve private evidence')
+            verify = next(s for s in steps if s.get('id') == 'publication-check')
+            upload = next(s for s in steps if s.get('uses', '').startswith('actions/upload-artifact@'))
             self.assertLess(steps.index(initialize), steps.index(preflight))
             self.assertLess(steps.index(preflight), steps.index(suite))
             self.assertLess(steps.index(preflight), steps.index(capacity))
@@ -480,7 +483,13 @@ if os.environ['LOG_MODE'] == 'delayed' and count >= 3: print('Build complete: 2 
             self.assertEqual(preflight['run'], 'bash .github/scripts/check-build-output.sh ci-tools')
             self.assertNotIn('if', preflight)
             self.assertNotIn('continue-on-error', preflight)
-            for mode in ('validate', 'build', 'firmware'):
+            regular_mode = "inputs.mode != 'preflight'"
+            self.assertEqual(initialize['if'], '${{ ' + regular_mode + ' }}')
+            self.assertEqual(suite['if'], initialize['if'])
+            self.assertEqual(archive['if'], 'always()')
+            self.assertEqual(verify['if'], '${{ always() && ' + regular_mode + ' }}')
+            self.assertIn(regular_mode, upload['if'])
+            for mode in ('preflight', 'validate', 'build', 'firmware'):
                 for status, capacity_status in ((0, 0), (127, 0), (0, 23)):
                     with self.subTest(job=job_id, mode=mode, status=status, capacity=capacity_status):
                         calls.write_bytes(b'')
@@ -492,8 +501,10 @@ if os.environ['LOG_MODE'] == 'delayed' and count >= 3: print('Build complete: 2 
                                    CAPACITY_STATUS=str(capacity_status), CAPACITY_CAPTURE=str(capacity_calls),
                                    PATH=str(binary) + os.pathsep + os.environ['PATH'],
                                    WORKFLOW_CAPTURE=str(calls))
-                        result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c',
-                                                 preflight['run'] + '\n' + capacity['run'] + '\n' + suite['run']],
+                        run_steps = [preflight['run'], capacity['run']]
+                        if mode != 'preflight':
+                            run_steps.append(suite['run'])
+                        result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', '\n'.join(run_steps)],
                                                 cwd=self.root, env=env, capture_output=True)
                         self.assertEqual(result.returncode, status or capacity_status, result.stderr.decode())
                         if status == 0:
@@ -502,13 +513,37 @@ if os.environ['LOG_MODE'] == 'delayed' and count >= 3: print('Build complete: 2 
                         else:
                             self.assertFalse(capacity_calls.exists())
                         expected = ['ci-tools']
-                        if status == capacity_status == 0:
+                        if status == capacity_status == 0 and mode != 'preflight':
                             selections = ('all',) if mode == 'build' else ('build',) if mode == 'firmware' else ('shell', 'docker')
                             for selection in selections:
                                 expected += ['ci-tests', selection]
                         self.assertEqual(calls.read_bytes().decode().split('\0'), expected + [''])
                         executions += 1
-        self.assertEqual(executions, 27)
+        self.assertEqual(executions, 36)
+
+    def test_runner_preflight_requires_a_linux_engine(self):
+        docker = self.root / 'docker'
+        docker.write_text(
+            '#!/usr/bin/env bash\nset -eu\n'
+            'case "$*" in\n'
+            '  "info --format {{.OSType}}") printf "%b" "$ENGINE_OS"; exit "$ENGINE_STATUS" ;;\n'
+            '  info|--version) exit 0 ;;\n'
+            '  version) printf "server version checked\\n" ;;\n'
+            '  *) exit 99 ;;\n'
+            'esac\n')
+        docker.chmod(0o755)
+        for engine, status, expected in (('linux\n', 0, 0), ('linux\r\n', 0, 0),
+                                         ('windows\r\n', 0, 1), ('', 0, 1), ('linux\n', 23, 23)):
+            with self.subTest(engine=engine, engine_status=status):
+                env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
+                           ENGINE_OS=engine, ENGINE_STATUS=str(status))
+                result = subprocess.run(['bash', '/tmp/check-runner-tools.sh'], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertEqual('[preflight] ok' in result.stdout, expected == 0)
+                self.assertEqual('server version checked' in result.stdout, expected == 0)
+                if expected == 1:
+                    self.assertIn('Docker must use the Linux container engine.', result.stderr)
 
     def make_image_selection_daemon(self):
         binary = self.root / 'bin'

@@ -40,6 +40,12 @@ docker --version
 echo "[preflight] docker daemon"
 ensure_docker_daemon
 
+engine_os="$(docker info --format '{{.OSType}}')"
+case "${engine_os}" in
+  linux|$'linux\r') ;;
+  *) echo "Docker must use the Linux container engine." >&2; exit 1 ;;
+esac
+
 echo "[preflight] docker server"
 docker version
 
