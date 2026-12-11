@@ -1243,6 +1243,26 @@ elif sys.argv[1] not in ("info", "rm"): sys.exit(99)
         self.assertEqual(actual['build']['kconfig'], 'Kconfig')
         self.assertEqual(actual['build']['settings'], {'board_root': '.', 'dts_root': '.', 'snippet_root': '.'})
 
+    def workspace_git_template(self):
+        template = self.root / 'checkout-template'
+        if not template.exists():
+            git_env = dict(os.environ, GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                           GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+            subprocess.run(['git', 'init', '-q', '--template=', str(template)], env=git_env, check=True)
+            subprocess.run(['git', 'commit', '-qm', 'Fixture checkout', '--allow-empty'],
+                           cwd=template, env=git_env, check=True)
+            subprocess.run(['git', 'update-ref', 'refs/heads/manifest-rev', 'HEAD'],
+                           cwd=template, env=git_env, check=True)
+            self.checkout_revision = subprocess.check_output(
+                ['git', 'rev-parse', 'HEAD'], cwd=template, text=True).strip()
+        return template / '.git'
+
+    def workspace_ready_stamp(self, manifest, projects):
+        checkouts = ''.join(f'{name}\t{os.path.normpath(path)}\t{self.checkout_revision}\n'
+                            for name, path in projects)
+        ready = manifest.rstrip('\n') + '\nactive-checkouts:\n' + checkouts
+        return 'complete-resolved-checkouts:' + hashlib.sha256(ready.encode()).hexdigest() + '\n'
+
     def make_workspace(self, project_path='modules/project', fail_copy=False, fail_remove=False,
                        *, document=None, jobs=1, prior_overlay=True, local_override=False,
                        update_actions=(), attempts=1, force_update=False):
@@ -1261,6 +1281,9 @@ elif sys.argv[1] not in ("info", "rm"): sys.exit(99)
         project = workspace / project_path
         project.mkdir(parents=True, exist_ok=True)
         (project / 'content.txt').write_text('local override\n')
+        template = self.workspace_git_template()
+        for checkout in (workspace / 'zmk', project):
+            shutil.copytree(template, checkout / '.git', dirs_exist_ok=True)
         backup = workspace / '.west/local-overlay-backups/project'
         stamp = workspace / '.west/local-overlays.tsv'
         (workspace / '.west').mkdir(exist_ok=True)
@@ -1268,13 +1291,13 @@ elif sys.argv[1] not in ("info", "rm"): sys.exit(99)
         if prior_overlay:
             backup.mkdir(parents=True)
             (backup / 'content.txt').write_text('original project\n')
+            shutil.copytree(template, backup / '.git')
             stamp.write_text('project\t' + project_path + '\n')
         manifest_stamp = workspace / '.west/manifest.sha256'
         digest = hashlib.sha256(manifest.encode()).hexdigest()
-        active = 'zmk\tzmk\nproject\t' + os.path.normpath(project_path)
-        ready = 'complete-resolved-active:' + hashlib.sha256(
-            (manifest.rstrip('\n') + '\nactive-projects:\n' + active + '\n').encode()).hexdigest()
-        manifest_stamp.write_text(('stale' if force_update else ready) + '\n')
+        projects = [('zmk', 'zmk'), ('project', project_path)]
+        ready = self.workspace_ready_stamp(manifest, projects)
+        manifest_stamp.write_text('stale\n' if force_update else ready)
         inputs = case_root / 'inputs'
         inputs.mkdir()
         if local_override:
@@ -1289,13 +1312,21 @@ elif sys.argv[1] not in ("info", "rm"): sys.exit(99)
         fake_bin = case_root / 'fake-bin'
         fake_bin.mkdir()
         (fake_bin / 'west').write_text('''#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, shutil, subprocess, sys
 with open(os.environ['PROBE_ARGV'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')
 with open(os.environ['PROBE_COMMANDS'], 'a') as log: log.write('west ' + ' '.join(sys.argv[1:]) + '\\n')
 if os.environ.get('PROBE_ALL_REAL_WEST') == '1' and sys.argv[1] not in ('build', 'zephyr-export'):
     sys.exit(subprocess.call([os.environ['PROBE_REAL_WEST']] + sys.argv[1:]))
 projects = [('zmk', 'zmk'), ('project', os.environ['PROBE_PROJECT_PATH'])]
 if os.environ.get('PROBE_OMIT_PROJECT') == '1': projects = projects[:1]
+
+def populate_checkout(name, path, *, git_metadata=True):
+    target = pathlib.Path(os.environ['WORK_DIR']) / path
+    target.mkdir(parents=True, exist_ok=True)
+    (target / 'content.txt').write_text('resolved ' + name + '\\n')
+    if git_metadata:
+        shutil.copytree(os.environ['PROBE_GIT_TEMPLATE'], target / '.git', dirs_exist_ok=True)
+
 if sys.argv[1] == 'list':
     if pathlib.Path(os.environ['PROBE_DIAGNOSTIC_LIST_FAILURE']).exists():
         print('zmk\\tzmk')
@@ -1314,8 +1345,8 @@ if sys.argv[1] == 'list':
 elif sys.argv[1] == 'update':
     control = json.loads(pathlib.Path(os.environ['PROBE_CONTROL']).read_text())
     if '--' in sys.argv:
-        name = sys.argv[sys.argv.index('--') + 1]
-        action = control.get('diagnostics', {}).get(name, {'exit': 0})
+        selected = sys.argv[sys.argv.index('--') + 1]
+        action = control.get('diagnostics', {}).get(selected, {'exit': 0})
         status = action.get('exit', 0)
         if action.get('change_import'):
             manifest = pathlib.Path(os.environ['WORK_DIR']) / 'config/dependencies.yml'
@@ -1323,7 +1354,10 @@ elif sys.argv[1] == 'update':
         if action.get('list_failure'):
             pathlib.Path(os.environ['PROBE_DIAGNOSTIC_LIST_FAILURE']).touch()
         if status:
-            print(action.get('error', 'ERROR: update failed for project ' + name), file=sys.stderr)
+            print(action.get('error', 'ERROR: update failed for project ' + selected), file=sys.stderr)
+        else:
+            for name, path in projects:
+                if name == selected: populate_checkout(name, path)
         sys.exit(status)
     counter = pathlib.Path(os.environ['PROBE_UPDATE_COUNT'])
     attempt = int(counter.read_text()) + 1 if counter.exists() else 1
@@ -1338,9 +1372,7 @@ elif sys.argv[1] == 'update':
     workspace = pathlib.Path(os.environ['WORK_DIR'])
     for name, path in projects:
         if status == 0 or (action.get('failed') is not None and name not in action['failed']):
-            target = workspace / path
-            target.mkdir(parents=True, exist_ok=True)
-            (target / 'content.txt').write_text('resolved ' + name + '\\n')
+            populate_checkout(name, path, git_metadata=name not in action.get('missing_git', ()))
     if status and action.get('partial'):
         target = workspace / os.environ['PROBE_PROJECT_PATH']
         (target / '.git').mkdir(parents=True, exist_ok=True)
@@ -1395,7 +1427,7 @@ shutil.copytree(source, destination, dirs_exist_ok=True)
         if fail_remove:
             (fake_bin / 'rsync').unlink()
             for command in ('bash', 'python3', 'tar', 'mkdir', 'find', 'basename',
-                            'dirname', 'sha256sum', 'awk', 'cat', 'ls', 'mktemp', 'tee', 'seq'):
+                            'dirname', 'sha256sum', 'awk', 'cat', 'ls', 'mktemp', 'tee', 'seq', 'git'):
                 path = shutil.which(command)
                 self.assertIsNotNone(path, command)
                 (fake_bin / command).symlink_to(path)
@@ -1417,6 +1449,7 @@ os.execv(os.environ['PROBE_REAL_RM'], ['rm'] + sys.argv[1:])
                    PROBE_COMMANDS=str(commands), PROBE_ARGV=str(commands.with_suffix('.argv.jsonl')),
                    PROBE_BUILD_ENV=str(case_root / 'build-env.jsonl'),
                    PROBE_PROJECT_PATH=project_path, PROBE_CONTROL=str(control), PROBE_UPDATE_COUNT=str(counter),
+                   PROBE_GIT_TEMPLATE=str(template),
                    PROBE_DIAGNOSTIC_LIST_FAILURE=str(case_root / 'diagnostic-list-failure'),
                    PROBE_FAIL_COPY=str(int(fail_copy)), PROBE_PROJECT_DIR=str(project),
                    PROBE_REAL_WEST=shutil.which('west'), PROBE_REAL_RM=shutil.which('rm'))
@@ -1877,10 +1910,10 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
             "projects = [('zmk', 'zmk'), ('project', os.environ['PROBE_PROJECT_PATH']), ('second', 'modules/second')]"))
         # This cache was earned with all three active projects. Restoration
         # changes overlay state, not the selected dependency graph.
-        ready_graph = ('manifest: {projects: []}\nactive-projects:\nzmk\tzmk\n'
-                       'project\tmodules/project\nsecond\tmodules/second\n')
-        case.manifest_stamp.write_text('complete-resolved-active:' +
-                                       hashlib.sha256(ready_graph.encode()).hexdigest() + '\n')
+        shutil.copytree(self.workspace_git_template(), backup / '.git')
+        case.manifest_stamp.write_text(self.workspace_ready_stamp(
+            'manifest: {projects: []}', [
+                ('zmk', 'zmk'), ('project', 'modules/project'), ('second', 'modules/second')]))
         rsync = fake / 'rsync'
         rsync.write_text(rsync.read_text().replace(
             "if 'local-overlay-backups' in source.parts and",
@@ -2038,9 +2071,8 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
         case = self.make_workspace(prior_overlay=False)
         reached, release = case.root / 'build-reached', case.root / 'build-release'
         west = pathlib.Path(case.env['PATH'].split(os.pathsep)[0]) / 'west'
-        text = west.read_text().replace('import json, os, pathlib, subprocess, sys',
-                                        'import json, os, pathlib, subprocess, sys, time')
-        text = text.replace("    status = int(os.environ.get('PROBE_BUILD_EXIT', '71'))", '''    if os.environ.get('PROBE_BLOCK_BUILD') == '1':
+        text = west.read_text().replace("    status = int(os.environ.get('PROBE_BUILD_EXIT', '71'))", '''    if os.environ.get('PROBE_BLOCK_BUILD') == '1':
+        import time
         pathlib.Path(os.environ['PROBE_REACHED']).touch()
         while not pathlib.Path(os.environ['PROBE_RELEASE']).exists(): time.sleep(.01)
     status = int(os.environ.get('PROBE_BUILD_EXIT', '71'))''')
@@ -2176,7 +2208,7 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
                                            update_actions=[{'exit': 0 if succeeds else 23}])
                 case.env['PROBE_LIST_FAILURE'] = 'before-update' if succeeds else 'always'
                 cached = case.workspace / 'zmk/.git/cached-object'
-                cached.parent.mkdir()
+                cached.parent.mkdir(exist_ok=True)
                 cached.write_text('cached git object\n')
                 (case.project / 'content.txt').write_text('cached project\n')
                 stale = case.workspace / 'retired-cache'
@@ -2467,18 +2499,88 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
         self.assertEqual(git('rev-parse', 'HEAD', cwd=case.project), revision_b)
         self.assertEqual(case.manifest_stamp.read_text(), ready_stamp)
 
+    def test_real_west_rechecks_warm_checkout_identity(self):
+        repository = self.root / 'checkout-origin'
+        repository.mkdir()
+        git_env = dict(os.environ, GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                       GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+
+        def git(*args, cwd=repository):
+            result = subprocess.run(['git', *args], cwd=cwd, env=git_env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout.strip()
+
+        git('init', '-q')
+        (repository / 'content.txt').write_text('older revision\n')
+        git('add', 'content.txt')
+        git('commit', '-qm', 'Older revision')
+        older = git('rev-parse', 'HEAD')
+        (repository / 'content.txt').write_text('pinned revision\n')
+        git('commit', '-qam', 'Pinned revision')
+        pinned = git('rev-parse', 'HEAD')
+        git('branch', 'fixture-ref', pinned)
+
+        project_path = 'modules/dependency 名前'
+        for fault in ('head', 'head-and-manifest-ref', 'missing-git'):
+            with self.subTest(fault=fault):
+                case = self.make_workspace(project_path=project_path, prior_overlay=False)
+                case.env['PROBE_ALL_REAL_WEST'] = '1'
+                shutil.rmtree(case.workspace / 'zmk')
+                shutil.rmtree(case.project)
+                projects = [
+                    dict(name='zmk', url=repository.as_uri(), revision=pinned),
+                    dict(name='project', path=project_path, url=repository.as_uri(),
+                         revision='fixture-ref' if fault == 'head-and-manifest-ref' else pinned),
+                ]
+                (case.source / 'config/west.yml').write_text(yaml.safe_dump({'manifest': {'projects': projects}}))
+                manifest_ref = 'refs/heads/manifest-rev'
+                result, output = self.run_workspace(case)
+                self.assertEqual(result.returncode, 71, output)
+                self.assertEqual(git('rev-parse', 'HEAD', cwd=case.project), pinned)
+                ready_stamp = case.manifest_stamp.read_bytes()
+                result, output = self.run_workspace(case)
+                self.assertEqual(result.returncode, 71, output)
+                self.assertNotIn('Updating west dependencies', output)
+                self.assertEqual(case.manifest_stamp.read_bytes(), ready_stamp)
+
+                if fault == 'missing-git':
+                    (case.project / '.git').rename(case.root / 'saved-git')
+                    (case.project / 'content.txt').write_text('leftover local contents\n')
+                    result, output = self.run_workspace(case)
+                    self.assertIn('Updating west dependencies', output)
+                    self.assertNotIn('controlled build boundary reached', output)
+                    self.assertNotIn(result.returncode, (0, 71), output)
+                    self.assertFalse(case.manifest_stamp.exists())
+                    self.assertEqual((case.project / 'content.txt').read_text(), 'leftover local contents\n')
+                    (case.project / 'content.txt').rename(case.root / 'saved-content.txt')
+                    result, output = self.run_workspace(case)
+                    self.assertEqual(result.returncode, 71, output)
+                    self.assertEqual(git('rev-parse', 'HEAD', cwd=case.project), pinned)
+                    self.assertEqual(case.manifest_stamp.read_bytes(), ready_stamp)
+                    continue
+
+                git('checkout', '-q', '--detach', older, cwd=case.project)
+                if fault == 'head-and-manifest-ref':
+                    git('update-ref', manifest_ref, older, cwd=case.project)
+                result, output = self.run_workspace(case)
+                self.assertIn('Updating west dependencies', output)
+                self.assertEqual(result.returncode, 71, output)
+                self.assertEqual(git('rev-parse', 'HEAD', cwd=case.project), pinned)
+                self.assertEqual(git('rev-parse', manifest_ref, cwd=case.project), pinned)
+                self.assertEqual((case.project / 'content.txt').read_text(), 'pinned revision\n')
+                self.assertEqual(case.manifest_stamp.read_bytes(), ready_stamp)
+
     def test_active_selection_change_invalidates_ready_stamp(self):
         case = self.make_workspace(prior_overlay=False, update_actions=[{'exit': 0}])
         # The complete resolved manifest is unchanged. The previous stamp was
         # earned with only zmk active; reenabling project requires a new update.
-        inactive = 'manifest: {projects: []}\nactive-projects:\nzmk\tzmk\n'
-        case.manifest_stamp.write_text('complete-resolved-active:' +
-                                       hashlib.sha256(inactive.encode()).hexdigest() + '\n')
+        case.manifest_stamp.write_text(self.workspace_ready_stamp(
+            'manifest: {projects: []}', [('zmk', 'zmk')]))
         result, output = self.run_workspace(case)
         self.assertEqual(result.returncode, 71, output)
         self.assertEqual(case.counter.read_text(), '1')
         self.assertEqual((case.project / 'content.txt').read_text(), 'resolved project\n')
-        self.assertEqual(case.manifest_stamp.read_text(), case.ready + '\n')
+        self.assertEqual(case.manifest_stamp.read_text(), case.ready)
 
     def test_pruning_normalizes_in_workspace_parent_components(self):
         for path in ('project', './project', 'modules/../project', 'case..name/project'):
@@ -2500,13 +2602,13 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
                 package = zephyr / 'share/zephyr-package/cmake'
                 package.mkdir(parents=True)
                 (package / 'ZephyrConfig.cmake').touch()
+                shutil.copytree(self.workspace_git_template(), zephyr / '.git')
                 west = pathlib.Path(case.env['PATH'].split(os.pathsep)[0]) / 'west'
                 text = west.read_text().replace("projects = [('zmk', 'zmk'),", "projects = [('zephyr', 'zephyr'), ('zmk', 'zmk'),")
                 text = text.replace("    fault = os.environ.get('PROBE_LIST_FAILURE')", "    if wanted == 'zephyr':\n        print(str(pathlib.Path(os.environ['WORK_DIR']) / 'zephyr'))\n        sys.exit(0)\n    fault = os.environ.get('PROBE_LIST_FAILURE')")
                 west.write_text(text)
-                standalone_ready = 'manifest: {projects: []}\nactive-projects:\nzephyr\tzephyr\nzmk\tzmk\nproject\tmodules/project\n'
-                case.manifest_stamp.write_text('complete-resolved-active:' +
-                                               hashlib.sha256(standalone_ready.encode()).hexdigest() + '\n')
+                case.manifest_stamp.write_text(self.workspace_ready_stamp(
+                    'manifest: {projects: []}', [('zephyr', 'zephyr'), ('zmk', 'zmk'), ('project', 'modules/project')]))
                 case.env['PROBE_BUILD_EXIT'] = '0'
                 result, output = self.run_workspace(case)
                 self.assertEqual(result.returncode, 0, output)
@@ -2558,7 +2660,7 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
         self.assertIn('Retrying west update (2/2)', output)
         self.assertEqual(case.counter.read_text(), '2')
         self.assertFalse(case.lock.exists())
-        self.assertEqual(case.manifest_stamp.read_text(), case.ready + '\n')
+        self.assertEqual(case.manifest_stamp.read_text(), case.ready)
         self.assertEqual((case.project / 'content.txt').read_text(), 'resolved project\n')
         result, output = self.run_workspace(case)
         self.assertEqual(result.returncode, 71, output)
@@ -2578,7 +2680,19 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
         self.assertEqual(result.returncode, 71, output)
         self.assertEqual(case.counter.read_text(), '2')
         self.assertEqual((case.project / 'content.txt').read_text(), 'resolved project\n')
-        self.assertEqual(case.manifest_stamp.read_text(), case.ready + '\n')
+        self.assertEqual(case.manifest_stamp.read_text(), case.ready)
+
+    def test_successful_west_exit_cannot_stamp_an_unverified_checkout(self):
+        case = self.make_workspace(prior_overlay=False, update_actions=[{'exit': 0, 'missing_git': ['project']}])
+        shutil.rmtree(case.project)
+        result, output = self.run_workspace(case)
+        self.assertEqual(case.counter.read_text(), '1')
+        self.assertIn('controlled update attempt 1 status=0', output)
+        self.assertIn('Cannot verify west checkout: project', output)
+        self.assertNotIn('controlled build boundary reached', output)
+        self.assertNotIn(result.returncode, (0, 71), output)
+        self.assertFalse(case.manifest_stamp.exists())
+        self.assertEqual((case.project / 'content.txt').read_text(), 'resolved project\n')
 
     def test_local_override_after_failed_update_requires_upstream_recovery(self):
         case = self.make_workspace(prior_overlay=False, local_override=True,
@@ -2594,7 +2708,7 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
         self.assertEqual(result.returncode, 71, output)
         self.assertEqual(case.counter.read_text(), '2')
         self.assertEqual((case.project / 'content.txt').read_text(), 'resolved project\n')
-        self.assertEqual(case.manifest_stamp.read_text(), case.ready + '\n')
+        self.assertEqual(case.manifest_stamp.read_text(), case.ready)
         result, output = self.run_workspace(case)
         self.assertEqual(result.returncode, 71, output)
         self.assertEqual(case.counter.read_text(), '2')
@@ -2858,17 +2972,22 @@ os.execv(os.environ['PUBLISH_REAL_MV'], ['mv'] + sys.argv[1:])
         self.assertEqual(case.counter.read_text(), '1')
 
     def test_legacy_manifest_marker_requires_reverification(self):
-        for prefix in ('', 'complete:', 'complete-resolved:'):
+        for prefix in ('', 'complete:', 'complete-resolved:', 'complete-resolved-active:'):
             with self.subTest(prefix=prefix):
                 case = self.make_workspace(prior_overlay=False, update_actions=[{'exit': 0}])
-                # Older formats lack the combined resolved-manifest and active-selection identity.
-                case.manifest_stamp.write_text(prefix + case.digest + '\n')
+                # The previous format already verified the manifest and active paths.
+                # Even an exact old digest lacks the checkout identities.
+                digest = case.digest
+                if prefix == 'complete-resolved-active:':
+                    old_stamp = 'manifest: {projects: []}\nactive-projects:\nzmk\tzmk\nproject\tmodules/project\n'
+                    digest = hashlib.sha256(old_stamp.encode()).hexdigest()
+                case.manifest_stamp.write_text(prefix + digest + '\n')
                 (case.project / 'content.txt').write_text('unverified legacy checkout\n')
                 result, output = self.run_workspace(case)
                 self.assertEqual(result.returncode, 71, output)
                 self.assertEqual((case.project / 'content.txt').read_text(), 'resolved project\n')
                 self.assertEqual(case.counter.read_text(), '1')
-                self.assertEqual(case.manifest_stamp.read_text(), case.ready + '\n')
+                self.assertEqual(case.manifest_stamp.read_text(), case.ready)
 
     def imported_manifest_workspace(self):
         case = self.make_workspace(prior_overlay=False, update_actions=[{'exit': 0}])

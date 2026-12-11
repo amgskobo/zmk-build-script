@@ -379,11 +379,12 @@ PY
     }
 
     manifest_digest() {
-        local resolved active
+        local resolved active checkouts
         # Resolve with west so local and project imports share west's own semantics.
         resolved="$(west manifest --resolve)" || return 1
         active="$(workspace_project_list)" || return 1
-        resolved="${resolved}"$'\nactive-projects:\n'"${active}"
+        checkouts="$(printf '%s\n' "${active}" | workspace_project_checkouts)" || return 1
+        resolved="${resolved}"$'\nactive-checkouts:\n'"${checkouts}"
         if command -v sha256sum >/dev/null 2>&1; then
             printf '%s\n' "${resolved}" | sha256sum | awk '{print $1}'
         else
@@ -394,19 +395,21 @@ PY
     manifest_stamp_value() {
         local digest
         digest="$(manifest_digest)" || return 1
-        printf 'complete-resolved-active:%s\n' "${digest}"
+        printf 'complete-resolved-checkouts:%s\n' "${digest}"
     }
 
     manifest_changed() {
-        local current
+        local saved current
         [ -f "${MANIFEST_STAMP}" ] || return 0
+        saved="$(cat "${MANIFEST_STAMP}")" || return 0
+        case "${saved}" in complete-resolved-checkouts:*) ;; *) return 0 ;; esac
         current="$(manifest_stamp_value)" || return 0
-        [ "${current}" != "$(cat "${MANIFEST_STAMP}")" ]
+        [ "${current}" != "${saved}" ]
     }
 
     stamp_manifest() {
         local current
-        current="$(manifest_stamp_value)" || fail "failed to resolve west manifest after dependency update"
+        current="$(manifest_stamp_value)" || fail "failed to resolve west manifest or verify project checkouts after dependency update"
         mkdir -p "$(dirname "${MANIFEST_STAMP}")"
         printf '%s\n' "${current}" > "${MANIFEST_STAMP}"
     }
@@ -419,6 +422,39 @@ PY
             return 1
         fi
         printf '%s\n' "${projects}" | normalize_project_paths
+    }
+
+    workspace_project_checkouts() {
+        python3 -c '
+import os
+import subprocess
+import sys
+
+workspace = sys.argv[1]
+for line in sys.stdin:
+    row = line.rstrip("\n")
+    if not row:
+        continue
+    name, path = row.split("\t", 1)
+    if name == "manifest":
+        print(row)
+        continue
+    checkout = os.path.realpath(os.path.join(workspace, path))
+    try:
+        output = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel", "HEAD^{commit}", "refs/heads/manifest-rev^{commit}"],
+            cwd=checkout, stderr=subprocess.DEVNULL,
+        )
+        root, head, manifest_rev = output.rstrip(b"\n").split(b"\n")
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        sys.exit(f"Cannot verify west checkout: {name}")
+    if os.path.realpath(os.fsdecode(root)) != checkout:
+        sys.exit(f"West project directory is not its own Git checkout: {name}")
+    if head != manifest_rev:
+        sys.exit(f"West project HEAD differs from manifest-rev: {name}")
+    # Record the commit too: HEAD and manifest-rev may both have moved.
+    print(row, head.decode("ascii"), sep="\t")
+' "${WORK_DIR}"
     }
 
     normalize_project_paths() {
@@ -545,12 +581,6 @@ for name in os.listdir(workspace):
                 printf '%s\t%s\n' "${name}" "${path}"
             fi
         done <<< "${projects}"
-    }
-
-    workspace_projects_missing() {
-        local missing
-        missing="$(missing_workspace_projects)" || return 0
-        [ -n "${missing}" ]
     }
 
     west_update_last_line() {
@@ -837,8 +867,8 @@ PY
         fi
         clear_local_overlay_projects
 
-        if manifest_changed || { [ "${APPLICATION_SOURCE}" = "zmk/app" ] && [ ! -d zmk ]; } ||
-            ! west list >/dev/null 2>&1 || workspace_projects_missing; then
+        if [ "${need_full_update}" = 0 ] &&
+            { manifest_changed || { [ "${APPLICATION_SOURCE}" = "zmk/app" ] && [ ! -d zmk ]; }; }; then
             need_full_update=1
         fi
 

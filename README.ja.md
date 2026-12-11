@@ -345,8 +345,11 @@ sourceとapplicationごとに専用volumeを使います。
 
 container は west workspace を再利用し、そこへは `config/` だけを同期します。
 ZMK は fresh な container source の `ZMK_CONFIG=/root/zmk-config/config` を使います。
-依存の再利用判定は import を含む resolved manifest と、local group filter を含む有効な active project
-選択で行います。旧形式の ready 記録は依存 update によって再検証します。update の失敗・中断後は再試行し、
+依存の再利用時は import を含む resolved manifest、local group filter を含む有効な active project
+選択、および各 active project の checkout commit を確認します。各 project は独立した Git checkout
+で、`HEAD` が West の `manifest-rev` と最後に成功した update の記録に一致する必要があります。
+Git metadata の欠損、commit の変化、旧形式の ready 記録があれば依存を update します。
+残存 file のため Git が安全に checkout できない場合は従来の失敗処理に従います。update の失敗・中断後は再試行し、
 解決できない manifest を ready と記録しません。古い workspace root の整理は、overlay 復元後に
 完全な project 一覧を取得できた場合だけ行います。復元失敗ではbuildを止め、backupと復旧記録を保持します。
 project / overlay の宛先は symlink の親を経由しても物理的に workspace 内に収まる必要があります。

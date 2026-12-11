@@ -373,9 +373,13 @@ Use a dedicated volume per source and application; see
 
 The container keeps a west workspace and copies only `config/` into it. ZMK uses
 `ZMK_CONFIG=/root/zmk-config/config` from the fresh container source. Dependency
-reuse checks the resolved manifest, including imports, and the effective active
-project selection, including local group filters. Older readiness records are
-revalidated by updating dependencies. Failed or interrupted
+reuse checks the resolved manifest, including imports, the effective active
+project selection, including local group filters, and the checked-out commit of
+each active project. Each project must be its own Git checkout with `HEAD`
+matching West's `manifest-rev`; the commit must also match the one recorded after
+the last successful update. Missing Git metadata, changed commits and older
+readiness records trigger a dependency update. If Git cannot safely check out a
+project with leftover files, the existing failure handling applies. Failed or interrupted
 updates are retried; unresolved manifests cannot mark a cache ready. Obsolete
 workspace roots are pruned only after restoring overlays and obtaining a
 complete project list. A failed restoration stops the build and keeps the
